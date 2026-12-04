@@ -306,3 +306,43 @@ describe('agent mode', () => {
     warn.mockRestore();
   });
 });
+
+describe('page interaction', () => {
+  // react-chatbotify speaks an empty phrase on the first click, key press or
+  // touch to unlock iOS audio. Firefox on macOS wakes the audio output for it
+  // and pops, so the phrase must never reach the browser.
+  const realSpeechSynthesis = window.speechSynthesis;
+  const realUtterance = window.SpeechSynthesisUtterance;
+  let speak: jest.Mock;
+
+  beforeEach(() => {
+    speak = jest.fn();
+    class Utterance extends EventTarget {
+      text = '';
+      onend: (() => void) | null = null;
+      constructor() {
+        super();
+        this.addEventListener('end', () => this.onend?.());
+      }
+    }
+    Object.defineProperty(window, 'SpeechSynthesisUtterance', { value: Utterance, configurable: true });
+    Object.defineProperty(window, 'speechSynthesis', { value: { speak }, configurable: true });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, 'SpeechSynthesisUtterance', { value: realUtterance, configurable: true });
+    Object.defineProperty(window, 'speechSynthesis', { value: realSpeechSynthesis, configurable: true });
+  });
+
+  it('does not speak when the page is clicked', async () => {
+    renderBot();
+    await settle();
+
+    await act(async () => {
+      document.body.click();
+    });
+    await settle();
+
+    expect(speak).not.toHaveBeenCalled();
+  });
+});

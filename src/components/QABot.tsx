@@ -32,6 +32,7 @@ import {
 import { SessionProvider } from '../contexts/SessionContext';
 import { AnalyticsProvider, type AnalyticsEventInput } from '../contexts/AnalyticsContext';
 import { logger } from '../utils/logger';
+import { silenceEmptySpeech } from '../utils/silence-empty-speech';
 import type { Settings, Flow } from 'react-chatbotify';
 import {
   fixedReactChatbotifySettings,
@@ -120,6 +121,12 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
   // Log version on mount (when debug enabled)
   useEffect(() => {
     logger.version();
+  }, []);
+
+  // Keep react-chatbotify's empty iOS-unlock phrase from popping the audio
+  // output on every click (Firefox on macOS).
+  useEffect(() => {
+    silenceEmptySpeech();
   }, []);
 
   // Session management - use ref so session can change without recreating flow

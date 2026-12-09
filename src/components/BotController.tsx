@@ -14,8 +14,11 @@ const ASK_SETTLE_MS = 150;
 const ASK_READY_TIMEOUT_MS = 10000;
 // How long the flow sits on another flow's step before ask() gives up.
 const ASK_OTHER_FLOW_MS = 1500;
-// How long a question waits for the reply before it, and for its own to finish.
-const ASK_TURN_TIMEOUT_MS = 120000;
+// How long a question waits for the reply before it, and for its own to go out.
+const ASK_TURN_TIMEOUT_MS = 45000;
+// react-chatbotify shows a typed message, then waits about a second before
+// running the step. Until the flow takes that turn, the bot counts as busy.
+const ASK_TYPED_TURN_MS = 2000;
 const ASK_TURN_START_TIMEOUT_MS = 2000;
 
 const wait = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
@@ -42,6 +45,7 @@ interface BotControllerProps {
   /** The flow's turn-taking state, kept current by the Q&A flow. */
   askStatus: React.RefObject<AskStatus>;
   isResetting: () => boolean;
+  getSessionId: () => string | null;
   /** Steps where a question may be sent; see QABotProps.askPaths. */
   askPaths?: string[];
   /** Longest question ask() will send, the same limit as typed input. */
@@ -61,6 +65,7 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
   embedded,
   askStatus,
   isResetting,
+  getSessionId,
   askPaths,
   characterLimit,
   currentOpen,
@@ -78,6 +83,22 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
   // Questions from ask(): the queue they wait in, and the ones not yet answered.
   const askQueueRef = useRef<Promise<void>>(Promise.resolve());
   const askedRef = useRef(new Map<string, Promise<boolean>>());
+  // Set on unmount, so a queued question is not sent into a bot that is gone.
+  const disposedRef = useRef(false);
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => { disposedRef.current = true; };
+  }, []);
+  // A question the user typed (or an option they clicked) that the flow has
+  // not taken yet.
+  const typedRef = useRef<{ at: number; turns: number } | null>(null);
+  useEffect(() => {
+    const onSubmit = () => {
+      typedRef.current = { at: Date.now(), turns: askStatus.current?.turns ?? 0 };
+    };
+    window.addEventListener('rcb-user-submit-text', onSubmit);
+    return () => window.removeEventListener('rcb-user-submit-text', onSubmit);
+  }, [askStatus]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const chatWindowRef = useRef(chatWindow);
@@ -150,13 +171,21 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
     ask: (question: string): Promise<boolean> => {
       const text = (question ?? '').trim().slice(0, characterLimit);
       if (!text) return Promise.resolve(false);
-      // A double submit asks once, and both callers get the one result.
-      const pending = askedRef.current.get(text);
+      // A double submit asks once, and both callers get the one result. A
+      // new conversation is a new question.
+      const key = `${getSessionId() ?? ''}\n${text}`;
+      const pending = askedRef.current.get(key);
       if (pending) return pending;
 
       if (!embedded) chatWindowRef.current?.toggleChatWindow?.(true);
 
       const status = () => askStatus.current!;
+      const gone = () => disposedRef.current;
+      const busy = () => {
+        const typed = typedRef.current;
+        if (typed && status().turns === typed.turns && Date.now() - typed.at < ASK_TYPED_TURN_MS) return true;
+        return status().isBusy();
+      };
       const paths = askPaths ?? DEFAULT_ASK_PATHS;
       const inputReady = () => pathsRef.current.getCurrPath() !== null
         && !textAreaRef.current.textAreaDisabled && !isResetting();
@@ -164,7 +193,8 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
       const run = async (): Promise<boolean> => {
         // One question at a time: the flow reads the newest user message as
         // its input, so a second one sent mid-reply would replace the first.
-        await waitUntil(() => !status().isBusy(), ASK_TURN_TIMEOUT_MS);
+        await waitUntil(() => gone() || !busy(), ASK_TURN_TIMEOUT_MS);
+        if (gone() || busy()) return false;
 
         // Wait for the flow to rest on a step that takes input. A step that
         // is passing through (the welcome, a reset) is not one.
@@ -173,7 +203,7 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
         let restingSince = 0;
         let rawPath: string | null = null;
         let rawSince = 0;
-        while (Date.now() < deadline) {
+        while (Date.now() < deadline && !gone()) {
           const current = inputReady() ? pathsRef.current.getCurrPath() : null;
           if (current === null || current !== path) {
             path = current;
@@ -183,6 +213,8 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
           }
           // Another flow's step (a ticket form, say) is not going to become
           // a question step; stop waiting. The start step always moves on.
+          // A question step with its input disabled gets the full wait: the
+          // answer before this one may still be streaming in.
           const raw = pathsRef.current.getCurrPath();
           if (raw !== rawPath) {
             rawPath = raw;
@@ -193,7 +225,7 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
           }
           await wait(ASK_POLL_MS);
         }
-        if (path === null || status().isBusy()) return false;
+        if (gone() || path === null || busy()) return false;
 
         // Mid-way through another flow (a ticket form, say) the text would be
         // taken as that step's answer. Leave it in the input for the user.
@@ -202,6 +234,8 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
           textAreaRef.current.focusTextArea();
           return false;
         }
+
+        if (Date.now() - restingSince < ASK_SETTLE_MS) return false;
 
         // The same route a preview card's buttons take: shown as the user's
         // message, which react-chatbotify reads as the step's input.
@@ -217,15 +251,15 @@ const BotController = forwardRef<BotControllerHandle, BotControllerProps>(({
       };
 
       const result = askQueueRef.current.then(run, run);
-      askedRef.current.set(text, result);
+      askedRef.current.set(key, result);
       askQueueRef.current = result.then(() => undefined, () => undefined);
       const forget = () => {
-        void waitUntil(() => !status().isBusy(), ASK_TURN_TIMEOUT_MS).then(() => askedRef.current.delete(text));
+        void waitUntil(() => gone() || !status().isBusy(), ASK_TURN_TIMEOUT_MS).then(() => askedRef.current.delete(key));
       };
       result.then(forget, forget);
       return result;
     }
-  }), [messages, chatWindow, embedded, onSetEnabled, characterLimit, askStatus, isResetting, askPaths]);
+  }), [messages, chatWindow, embedded, onSetEnabled, characterLimit, askStatus, isResetting, getSessionId, askPaths]);
   return null;
 });
 

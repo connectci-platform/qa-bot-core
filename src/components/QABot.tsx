@@ -336,8 +336,14 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   // What ask() reads to take its turn; the flow keeps it up to date.
   const askStatusRef = useRef<AskStatus>({ isBusy: () => false, turns: 0, sent: 0 });
+  // The flow is rebuilt when its props change, and the one before it may
+  // still have a reply in flight: keep the readers that are still busy.
+  const busyReadersRef = useRef<Array<() => boolean>>([]);
   const hostAskRef = useRef({
-    registerBusy: (isBusy: () => boolean) => { askStatusRef.current.isBusy = isBusy; },
+    registerBusy: (isBusy: () => boolean) => {
+      busyReadersRef.current = [...busyReadersRef.current.filter((reader) => reader()), isBusy];
+      askStatusRef.current.isBusy = () => busyReadersRef.current.some((reader) => reader());
+    },
     onTurnStart: () => { askStatusRef.current.turns += 1; },
     onQuestionSent: () => { askStatusRef.current.sent += 1; },
   });
@@ -586,6 +592,7 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
               embedded={settings.general?.embedded || false}
               askStatus={askStatusRef}
               isResetting={sessionGetter.current.isResetting}
+              getSessionId={sessionGetter.current.getSessionId}
               askPaths={askPaths}
               characterLimit={settings.chatInput?.characterLimit ?? fixedReactChatbotifySettings.chatInput?.characterLimit ?? 5000}
               currentOpen={open || false}

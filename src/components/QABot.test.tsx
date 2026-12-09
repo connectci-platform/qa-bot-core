@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom';
 import React from 'react';
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import QABot from './QABot';
 import { TOOLTIP_DISMISSED_KEY } from '../hooks/useTooltipVisibility';
 import type { BotControllerHandle } from '../config';
@@ -254,6 +254,74 @@ describe('ask', () => {
 
     expect(await first).toBe(true);
     expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question']);
+  });
+
+  it('holds a second question when the flow is rebuilt mid-reply', async () => {
+    let release: (value: Response) => void = () => undefined;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockResolvedValue(answer());
+    const { ref, rerender } = renderBot();
+    await settle();
+
+    await act(async () => {
+      void ref.current?.ask('First question');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    // A new callback identity rebuilds the flow while the reply is out.
+    rerender(
+      <QABot ref={ref} apiKey="key" isLoggedIn={true} qaEndpoint="https://agent.example/api/v1/query"
+        embedded welcomeMessage="Welcome to the bot" onAnalyticsEvent={() => undefined} />,
+    );
+    await act(async () => {
+      void ref.current?.ask('Second question');
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question']);
+    await act(async () => { release(answer()); });
+    await settle(600);
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question', 'Second question']);
+  });
+
+  it('waits for a question the user has just typed', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    const input = document.querySelector('.rcb-chat-input-textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'Typed question' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      void ref.current?.ask('Hero question');
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+    });
+    await settle(300);
+
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['Typed question', 'Hero question']);
+  }, 15000);
+
+  it('sends nothing once the bot is unmounted', async () => {
+    let release: (value: Response) => void = () => undefined;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockResolvedValue(answer());
+    const { ref, unmount } = renderBot();
+    await settle();
+
+    let second: Promise<boolean> | undefined;
+    await act(async () => {
+      void ref.current?.ask('First question');
+      second = ref.current?.ask('Second question');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    unmount();
+    release(answer());
+
+    expect(await second).toBe(false);
+    expect(questionCalls()).toHaveLength(1);
   });
 
   it('sends nothing for an empty question', async () => {

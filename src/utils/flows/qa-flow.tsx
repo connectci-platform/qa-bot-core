@@ -65,9 +65,11 @@ export interface CreateQAFlowParams {
   /**
    * Lets a host-asked question (the bot's ask() method) take its turn:
    * - registerBusy hands over a reader that is true while a reply is coming
-   *   in or a Turnstile challenge is waiting on the user;
+   *   in or a Turnstile challenge is waiting on the user. A rebuilt flow
+   *   registers again while the one before it may still be mid-reply, so
+   *   the receiver keeps every reader that is still busy;
    * - onTurnStart fires when the flow takes a question;
-   * - onQuestionSent fires when that question's request goes out.
+   * - onQuestionSent fires once that question's request has gone out.
    */
   hostAsk?: {
     registerBusy: (isBusy: () => boolean) => void;
@@ -270,6 +272,7 @@ export const createQAFlow = ({
   if (!agent && isLoggedIn === false && !allowAnonAccess) {
     // Track that login prompt was shown
     trackEvent?.({ type: 'chatbot_login_prompt_shown' });
+    hostAsk?.registerBusy(() => false);
 
     return {
       qa_loop: {
@@ -327,7 +330,10 @@ export const createQAFlow = ({
   const notifyCards = () => turnListeners.forEach((listener) => listener());
   // A challenge holds the pending question, and a second question sent
   // meanwhile would replace it.
-  hostAsk?.registerBusy(() => sending || turnstileState.needsChallenge);
+  // A challenge left behind by a reset belongs to a conversation that is gone.
+  hostAsk?.registerBusy(() => sending || (
+    turnstileState.needsChallenge && turnstileState.pendingQuery?.sessionId === getSessionId()
+  ));
   const isCancel = (text: string) => text.trim().toLowerCase().replace(/[.!]+$/, '') === 'cancel';
 
   // Agent requests carry the token; everything else is today's fetch.
@@ -700,7 +706,6 @@ export const createQAFlow = ({
       const queryId = uuidv4();
       feedbackQueryId = queryId;
 
-      hostAsk?.onQuestionSent();
       // Track question asked
       trackEvent?.({
         type: 'chatbot_question_sent',
@@ -770,6 +775,7 @@ export const createQAFlow = ({
         credentials: 'include',
         body: JSON.stringify(requestBody)
       });
+      hostAsk?.onQuestionSent();
 
       const statusReply = await agentStatusReply(endpoint, response);
       if (statusReply !== null) {

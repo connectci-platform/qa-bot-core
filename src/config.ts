@@ -200,6 +200,13 @@ export interface QABotProps {
   customFlow?: Flow;
 
   /**
+   * Flow steps where the bot is waiting for a question, so ask() may send
+   * one. Defaults to the built-in Q&A steps. Add a custom flow's own resting
+   * steps (a menu, say) and leave out any step that moves on by itself.
+   */
+  askPaths?: string[];
+
+  /**
    * Callback fired when trackable events occur.
    * Use this to wire up analytics (GTM, GA4, etc.)
    *
@@ -299,5 +306,12 @@ export interface BotControllerHandle {
   closeChat: () => void;
   toggleChat: () => void;
   setBotEnabled: (enabled: boolean) => void;
+  /**
+   * Opens the chat and asks a question as the user, through the normal input.
+   * Resolves true if the question was sent, false if it was empty, the input
+   * is disabled, or another flow is in progress (the text is then left in the
+   * input for the user to send).
+   */
+  ask: (question: string) => Promise<boolean>;
 }
 

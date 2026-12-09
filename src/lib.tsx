@@ -73,6 +73,7 @@ interface QABotInstance {
   openChat: () => void;
   closeChat: () => void;
   toggleChat: () => void;
+  ask: (question: string) => Promise<boolean>;
   destroy: () => void;
 }
 
@@ -110,6 +111,10 @@ const ProgrammaticQABot = React.forwardRef<BotControllerHandle, ProgrammaticQABo
       toggleChat: () => {
         setIsOpen(prev => !prev);
         qaRef.current?.toggleChat();
+      },
+      ask: (question: string) => {
+        setIsOpen(true);
+        return qaRef.current?.ask(question) ?? Promise.resolve(false);
       }
     }), []);
 
@@ -157,6 +162,7 @@ export function qaBot(config: QABotConfig): QABotInstance | undefined {
     openChat: () => wrapperRef.current?.openChat(),
     closeChat: () => wrapperRef.current?.closeChat(),
     toggleChat: () => wrapperRef.current?.toggleChat(),
+    ask: (question: string) => wrapperRef.current?.ask(question) ?? Promise.resolve(false),
     destroy: () => {
       wrapperRef.current = null;
       root.unmount();

@@ -129,6 +129,7 @@ const bot = qaBot({
 bot.openChat();
 bot.closeChat();
 bot.addMessage('Hello from code!');
+bot.ask('What is ACCESS?'); // Open the chat and ask as the user
 bot.destroy();
 ```
 
@@ -336,6 +337,7 @@ botRef.current.openChat();           // Open the chat window
 botRef.current.closeChat();          // Close the chat window
 botRef.current.toggleChat();         // Toggle chat window state
 botRef.current.addMessage("Hello!"); // Inject a message into the chat
+botRef.current.ask("What is ACCESS?"); // Open the chat and ask a question as the user
 botRef.current.setBotEnabled(false); // Change enabled state
 ```
 

@@ -62,6 +62,20 @@ export interface CreateQAFlowParams {
   sessionId: () => string | null;
   /** Function that returns whether we're currently resetting */
   isResetting?: () => boolean;
+  /**
+   * Lets a host-asked question (the bot's ask() method) take its turn:
+   * - registerBusy hands over a reader that is true while a reply is coming
+   *   in or a Turnstile challenge is waiting on the user. A rebuilt flow
+   *   registers again while the one before it may still be mid-reply, so
+   *   the receiver keeps every reader that is still busy;
+   * - onTurnStart fires when the flow takes a question;
+   * - onQuestionSent fires once that question's request has gone out.
+   */
+  hostAsk?: {
+    registerBusy: (isBusy: () => boolean) => void;
+    onTurnStart: () => void;
+    onQuestionSent: () => void;
+  };
   /** Whether the user is logged in. `undefined` means "open access mode" —
    *  treated as logged-in for gating purposes. */
   isLoggedIn?: boolean;
@@ -241,6 +255,7 @@ export const createQAFlow = ({
   apiKey,
   sessionId: getSessionId,
   isResetting = () => false,
+  hostAsk,
   isLoggedIn,
   allowAnonAccess = false,
   loginUrl = '/login',
@@ -257,6 +272,7 @@ export const createQAFlow = ({
   if (!agent && isLoggedIn === false && !allowAnonAccess) {
     // Track that login prompt was shown
     trackEvent?.({ type: 'chatbot_login_prompt_shown' });
+    hostAsk?.registerBusy(() => false);
 
     return {
       qa_loop: {
@@ -312,6 +328,12 @@ export const createQAFlow = ({
     };
   };
   const notifyCards = () => turnListeners.forEach((listener) => listener());
+  // A challenge holds the pending question, and a second question sent
+  // meanwhile would replace it.
+  // A challenge left behind by a reset belongs to a conversation that is gone.
+  hostAsk?.registerBusy(() => sending || (
+    turnstileState.needsChallenge && turnstileState.pendingQuery?.sessionId === getSessionId()
+  ));
   const isCancel = (text: string) => text.trim().toLowerCase().replace(/[.!]+$/, '') === 'cancel';
 
   // Agent requests carry the token; everything else is today's fetch.
@@ -641,6 +663,7 @@ export const createQAFlow = ({
   // for the caller to show, like the flow's message function.
   const ask = async (chatState: ChatIO, userInput: string, confirmIds?: string[]): Promise<string | void> => {
     sending = true;
+    hostAsk?.onTurnStart();
     if (confirmIds?.length || isCancel(userInput)) answeredCard = latestCard;
     notifyCards();
     try {
@@ -752,6 +775,7 @@ export const createQAFlow = ({
         credentials: 'include',
         body: JSON.stringify(requestBody)
       });
+      hostAsk?.onQuestionSent();
 
       const statusReply = await agentStatusReply(endpoint, response);
       if (statusReply !== null) {

@@ -5,7 +5,7 @@ import HtmlRenderer from "@rcb-plugins/html-renderer";
 import MarkdownRenderer from "@rcb-plugins/markdown-renderer";
 import InputValidator from "@rcb-plugins/input-validator";
 import MarkdownContent from './MarkdownContent';
-import BotController from './BotController';
+import BotController, { type AskStatus } from './BotController';
 import LoginButton from './LoginButton';
 import UserIcon from './UserIcon';
 import HistoryButton from './HistoryButton';
@@ -107,6 +107,7 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
 
     // Custom flow extension
     customFlow,
+    askPaths,
 
     // Analytics callback
     onAnalyticsEvent,
@@ -333,6 +334,19 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
 
   // Container ref for theming
   const containerRef = useRef<HTMLDivElement>(null);
+  // What ask() reads to take its turn; the flow keeps it up to date.
+  const askStatusRef = useRef<AskStatus>({ isBusy: () => false, turns: 0, sent: 0 });
+  // The flow is rebuilt when its props change, and the one before it may
+  // still have a reply in flight: keep the readers that are still busy.
+  const busyReadersRef = useRef<Array<() => boolean>>([]);
+  const hostAskRef = useRef({
+    registerBusy: (isBusy: () => boolean) => {
+      busyReadersRef.current = [...busyReadersRef.current.filter((reader) => reader()), isBusy];
+      askStatusRef.current.isBusy = () => busyReadersRef.current.some((reader) => reader());
+    },
+    onTurnStart: () => { askStatusRef.current.turns += 1; },
+    onQuestionSent: () => { askStatusRef.current.sent += 1; },
+  });
   const themeColors: ThemeColors = useThemeColors(containerRef, settings.general);
 
   // Update header based on login state
@@ -414,6 +428,7 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
       apiKey: apiKey,
       sessionId: sessionGetter.current.getSessionId,
       isResetting: sessionGetter.current.isResetting,
+      hostAsk: hostAskRef.current,
       isLoggedIn: hostLoggedIn,
       allowAnonAccess: allowAnonAccess,
       loginUrl: loginUrl || defaultValues.loginUrl,
@@ -575,6 +590,11 @@ const QABot = forwardRef<BotControllerHandle, QABotProps>((props, ref) => {
             <BotController
               ref={ref}
               embedded={settings.general?.embedded || false}
+              askStatus={askStatusRef}
+              isResetting={sessionGetter.current.isResetting}
+              getSessionId={sessionGetter.current.getSessionId}
+              askPaths={askPaths}
+              characterLimit={settings.chatInput?.characterLimit ?? fixedReactChatbotifySettings.chatInput?.characterLimit ?? 5000}
               currentOpen={open || false}
               enabled={isAgentMode ? hostEnabled : internalIsLoggedIn !== false}
               onSetEnabled={(enabled) => (isAgentMode ? setHostEnabled(enabled) : setInternalIsLoggedIn(enabled ? undefined : false))}

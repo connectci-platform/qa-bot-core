@@ -1,11 +1,13 @@
 import '@testing-library/jest-dom';
 import React from 'react';
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import QABot from './QABot';
 import { TOOLTIP_DISMISSED_KEY } from '../hooks/useTooltipVisibility';
 import type { BotControllerHandle } from '../config';
 
 jest.mock('../config', () => require('../test-utils/config-without-stream').default());
+// The real widget renders through a portal, which the chat's message renderer can't do under jsdom.
+jest.mock('./TurnstileWidget', () => ({ __esModule: true, default: () => null }));
 
 const settle = (ms = 50) => act(async () => {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -119,6 +121,226 @@ describe('sign-in state without agent auth', () => {
     await settle();
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ── ask() ──────────────────────────────────────────────────────────────
+
+describe('ask', () => {
+  const questionCalls = () => fetchMock.mock.calls.filter(([url]) => String(url) === 'https://agent.example/api/v1/query');
+  const answer = () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: async () => ({ response: 'ACCESS is a program.' }),
+    text: async () => JSON.stringify({ response: 'ACCESS is a program.' }),
+  }) as unknown as Response;
+
+  const ask = async (ref: React.RefObject<BotControllerHandle | null>, question: string) => {
+    let sent: boolean | undefined;
+    await act(async () => {
+      sent = await ref.current?.ask(question);
+    });
+    await settle();
+    return sent;
+  };
+
+  beforeEach(() => {
+    fetchMock.mockResolvedValue(answer());
+  });
+
+  it('shows the question as the user and queries the endpoint once', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    expect(await ask(ref, 'What is ACCESS?')).toBe(true);
+
+    const userMessages = Array.from(document.querySelectorAll('.rcb-user-message')).map((el) => el.textContent);
+    expect(userMessages).toEqual(['What is ACCESS?']);
+    expect(questionCalls()).toHaveLength(1);
+    expect(JSON.parse(questionCalls()[0][1].body).query).toBe('What is ACCESS?');
+  });
+
+  it('opens the floating chat', async () => {
+    const { ref } = renderBot({ embedded: false });
+    await settle();
+    expect(document.querySelector('.rcb-window-open')).not.toBeInTheDocument();
+
+    expect(await ask(ref, 'What is ACCESS?')).toBe(true);
+
+    expect(document.querySelector('.rcb-window-open')).toBeInTheDocument();
+    expect(questionCalls()).toHaveLength(1);
+  });
+
+  it('holds a second question until the first is answered', async () => {
+    let release: (value: Response) => void = () => undefined;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockResolvedValue(answer());
+    const { ref } = renderBot();
+    await settle();
+
+    let first: Promise<boolean> | undefined;
+    let second: Promise<boolean> | undefined;
+    await act(async () => {
+      first = ref.current?.ask('First question');
+      second = ref.current?.ask('Second question');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+
+    expect(questionCalls()).toHaveLength(1);
+    expect(JSON.parse(questionCalls()[0][1].body).query).toBe('First question');
+
+    await act(async () => {
+      release(answer());
+      await Promise.all([first, second]);
+    });
+    await settle(300);
+
+    const userMessages = Array.from(document.querySelectorAll('.rcb-user-message')).map((el) => el.textContent);
+    expect(userMessages).toEqual(['First question', 'Second question']);
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question', 'Second question']);
+  });
+
+  it('asks once when the same question is submitted twice', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    let results: (boolean | undefined)[] = [];
+    await act(async () => {
+      results = await Promise.all([ref.current?.ask('What is ACCESS?'), ref.current?.ask('What is ACCESS?')]);
+    });
+    await settle(300);
+
+    expect(results).toEqual([true, true]);
+    expect(document.querySelectorAll('.rcb-user-message')).toHaveLength(1);
+    expect(questionCalls()).toHaveLength(1);
+  });
+
+  it('sends once when asked before the welcome step has moved on', async () => {
+    const { ref } = renderBot();
+
+    // Not inside act: the question lands while the start step is active.
+    const sent = ref.current!.ask('What is ACCESS?');
+    for (let i = 0; i < 20; i += 1) await settle(50);
+    await act(async () => { await sent; });
+    await settle(200);
+
+    expect(await sent).toBe(true);
+    expect(document.querySelectorAll('.rcb-user-message')).toHaveLength(1);
+    expect(questionCalls()).toHaveLength(1);
+  });
+
+  it('holds a second question while a Turnstile challenge is waiting', async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ requires_turnstile: true, site_key: 'site-key' }),
+      text: async () => JSON.stringify({ requires_turnstile: true, site_key: 'site-key' }),
+    } as unknown as Response);
+    const { ref } = renderBot();
+    await settle();
+
+    let first: Promise<boolean> | undefined;
+    await act(async () => {
+      first = ref.current?.ask('First question');
+      void ref.current?.ask('Second question');
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+
+    expect(await first).toBe(true);
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question']);
+  });
+
+  it('holds a second question when the flow is rebuilt mid-reply', async () => {
+    let release: (value: Response) => void = () => undefined;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockResolvedValue(answer());
+    const { ref, rerender } = renderBot();
+    await settle();
+
+    await act(async () => {
+      void ref.current?.ask('First question');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    // A new callback identity rebuilds the flow while the reply is out.
+    rerender(
+      <QABot ref={ref} apiKey="key" isLoggedIn={true} qaEndpoint="https://agent.example/api/v1/query"
+        embedded welcomeMessage="Welcome to the bot" onAnalyticsEvent={() => undefined} />,
+    );
+    await act(async () => {
+      void ref.current?.ask('Second question');
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question']);
+    await act(async () => { release(answer()); });
+    await settle(600);
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['First question', 'Second question']);
+  });
+
+  it('waits for a question the user has just typed', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    const input = document.querySelector('.rcb-chat-input-textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'Typed question' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      void ref.current?.ask('Hero question');
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+    });
+    await settle(300);
+
+    expect(questionCalls().map(([, init]) => JSON.parse(init.body).query)).toEqual(['Typed question', 'Hero question']);
+  }, 15000);
+
+  it('sends nothing once the bot is unmounted', async () => {
+    let release: (value: Response) => void = () => undefined;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }))
+      .mockResolvedValue(answer());
+    const { ref, unmount } = renderBot();
+    await settle();
+
+    let second: Promise<boolean> | undefined;
+    await act(async () => {
+      void ref.current?.ask('First question');
+      second = ref.current?.ask('Second question');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    unmount();
+    release(answer());
+
+    expect(await second).toBe(false);
+    expect(questionCalls()).toHaveLength(1);
+  });
+
+  it('sends nothing for an empty question', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    expect(await ask(ref, '   ')).toBe(false);
+
+    expect(document.querySelector('.rcb-user-message')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('cuts a question at the typed-input limit', async () => {
+    const { ref } = renderBot();
+    await settle();
+
+    expect(await ask(ref, 'a'.repeat(6000))).toBe(true);
+
+    expect(JSON.parse(questionCalls()[0][1].body).query).toHaveLength(5000);
   });
 });
 

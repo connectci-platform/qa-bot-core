@@ -62,6 +62,18 @@ export interface CreateQAFlowParams {
   sessionId: () => string | null;
   /** Function that returns whether we're currently resetting */
   isResetting?: () => boolean;
+  /**
+   * Lets a host-asked question (the bot's ask() method) take its turn:
+   * - registerBusy hands over a reader that is true while a reply is coming
+   *   in or a Turnstile challenge is waiting on the user;
+   * - onTurnStart fires when the flow takes a question;
+   * - onQuestionSent fires when that question's request goes out.
+   */
+  hostAsk?: {
+    registerBusy: (isBusy: () => boolean) => void;
+    onTurnStart: () => void;
+    onQuestionSent: () => void;
+  };
   /** Whether the user is logged in. `undefined` means "open access mode" —
    *  treated as logged-in for gating purposes. */
   isLoggedIn?: boolean;
@@ -241,6 +253,7 @@ export const createQAFlow = ({
   apiKey,
   sessionId: getSessionId,
   isResetting = () => false,
+  hostAsk,
   isLoggedIn,
   allowAnonAccess = false,
   loginUrl = '/login',
@@ -312,6 +325,9 @@ export const createQAFlow = ({
     };
   };
   const notifyCards = () => turnListeners.forEach((listener) => listener());
+  // A challenge holds the pending question, and a second question sent
+  // meanwhile would replace it.
+  hostAsk?.registerBusy(() => sending || turnstileState.needsChallenge);
   const isCancel = (text: string) => text.trim().toLowerCase().replace(/[.!]+$/, '') === 'cancel';
 
   // Agent requests carry the token; everything else is today's fetch.
@@ -641,6 +657,7 @@ export const createQAFlow = ({
   // for the caller to show, like the flow's message function.
   const ask = async (chatState: ChatIO, userInput: string, confirmIds?: string[]): Promise<string | void> => {
     sending = true;
+    hostAsk?.onTurnStart();
     if (confirmIds?.length || isCancel(userInput)) answeredCard = latestCard;
     notifyCards();
     try {
@@ -683,6 +700,7 @@ export const createQAFlow = ({
       const queryId = uuidv4();
       feedbackQueryId = queryId;
 
+      hostAsk?.onQuestionSent();
       // Track question asked
       trackEvent?.({
         type: 'chatbot_question_sent',
